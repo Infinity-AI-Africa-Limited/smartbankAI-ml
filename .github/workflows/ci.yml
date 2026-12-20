@@ -74,6 +74,12 @@ jobs:
       - name: Validate synthetic data quality
         run: python scripts/validate_synthetic_data.py
 
+      # Integrity: does every artefact still match the manifest the agent loaders
+      # verify before they will deserialise it? Provenance: does every artefact
+      # carry a model card, and does that card state the advisory posture?
+      - name: Verify model artefact integrity and provenance
+        run: python scripts/verify_model_artefacts.py
+
       - name: Run unit tests
         run: pytest tests/unit -q
 
@@ -217,11 +223,26 @@ jobs:
       - name: Install test tooling
         run: pip install pytest pytest-asyncio httpx
 
+      # base-builder exists only to build the shared base image: it has no
+      # healthcheck and exits 0, so `up --wait` across every service fails on it.
+      # Build it explicitly, then start only the orchestrator dependency graph.
+      - name: Build the shared base image
+        run: docker compose -f infra/docker/docker-compose.yml build base-builder
+
       - name: Start the stack
-        run: docker compose -f infra/docker/docker-compose.yml up -d --build --wait
+        run: docker compose -f infra/docker/docker-compose.yml up -d --build --wait orchestrator
 
       - name: Health check
         run: ./scripts/health_check.sh
+
+      # A stubbed agent answers /health with 200 and cannot score anything, so
+      # reachability is not evidence a model loaded. Agents are private, so this
+      # runs inside the Compose network instead of probing published ports.
+      - name: Model loading gate
+        run: |
+          docker compose -f infra/docker/docker-compose.yml run --rm --no-deps \
+            --volume "$PWD:/repo" --workdir /repo --entrypoint python \
+            orchestrator scripts/verify_model_loading.py
 
       - name: Run live stack tests
         env:
