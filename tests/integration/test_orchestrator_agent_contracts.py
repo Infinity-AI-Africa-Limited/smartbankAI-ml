@@ -49,6 +49,27 @@ async def test_request_round_trips_to_an_advisory_response(client, request_type,
     assert body["contract_version"] == CONTRACT_VERSION
 
 
+@pytest.mark.parametrize(("request_type", "payload"), ROUND_TRIPS, ids=[rt.value for rt, _ in ROUND_TRIPS])
+async def test_every_routed_agent_accepts_the_payload(client, request_type, payload):
+    """A rejected supporting call still reports "advisory", so the status check above
+    missed credit_assessment sending credit features to the fraud agent."""
+    async with client:
+        response = await client.post("/v1/route", json=envelope(request_type, payload))
+
+    summary = response.json()["explanation"]["summary"] or ""
+    assert "Supporting signal unavailable" not in summary, summary
+
+
+async def test_aml_check_states_its_sar_review_advice(client):
+    """Regression: sar_review_recommended was dropped, leaving no recommendation."""
+    async with client:
+        response = await client.post("/v1/route", json=envelope(RequestType.AML_CHECK, AML))
+
+    body = response.json()
+    assert body["recommendation"] is not None, "AML advice was dropped in normalisation"
+    assert "Advisory only" in body["recommendation"], body["recommendation"]
+
+
 async def test_credit_assessment_returns_a_referral_recommendation(client):
     """Regression: the credit agent's advisory_recommendation was being dropped."""
     async with client:
@@ -92,7 +113,22 @@ async def test_primary_agent_outage_is_reported_unavailable(client, router):
     assert body["human_review_required"] is True
 
 
-async def test_supporting_agent_outage_stays_advisory_and_is_disclosed(client, router):
+async def test_credit_advice_does_not_depend_on_the_fraud_agent(client, router):
+    """Credit assessment must not be affected by a fraud-agent outage.
+
+    It used to route to fraud detection as well, sending credit features to an
+    agent that needs a transaction — so every supporting call was rejected, and
+    each rejection counted against the fraud circuit until routine credit traffic
+    opened it. That supporting call was removed; this pins the result at the HTTP
+    level, where nothing else asserts it.
+
+    This replaces a test that asserted the opposite — that a degraded supporting
+    agent is disclosed in the explanation. No route fans out to more than one
+    agent any more, so that behaviour is unreachable here. The normalisation
+    logic it covered is still exercised directly in
+    tests/unit/test_advisory_routing.py, which is where it belongs until a
+    multi-agent route is reintroduced.
+    """
     router.unreachable.add("fraud-detection")
     async with client:
         response = await client.post("/v1/route", json=envelope(RequestType.CREDIT_ASSESSMENT, CREDIT))
@@ -100,7 +136,25 @@ async def test_supporting_agent_outage_stays_advisory_and_is_disclosed(client, r
     body = response.json()
     assert body["status"] == "advisory"
     assert body["recommendation"].startswith("REFER")
-    assert "fraud_detection" in body["explanation"]["summary"]
+    assert body["model"]["agent"] == "credit_risk"
+    # Nothing about a fraud outage may surface in credit advice, because credit
+    # no longer consults that agent.
+    assert "fraud" not in (body["explanation"]["summary"] or "").lower()
+
+
+async def test_no_route_fans_out_to_more_than_one_agent(orchestrator_module):
+    """Guards the test above: if a multi-agent route returns, revisit it.
+
+    The supporting-agent disclosure path in normalise_advisory_result is still
+    live code. Reintroducing a fan-out without restoring an integration test for
+    the degraded case would leave it unexercised over HTTP.
+    """
+    multi = {name: routes for name, routes in orchestrator_module.ROUTE_MAP.items() if len(routes) > 1}
+    assert not multi, (
+        "a route now fans out to several agents: "
+        + ", ".join(sorted(multi))
+        + ". Restore an integration test covering a degraded supporting agent."
+    )
 
 
 async def test_agent_errors_do_not_leak_internals_to_the_platform(client, router):
