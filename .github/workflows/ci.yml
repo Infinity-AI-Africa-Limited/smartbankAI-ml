@@ -3,8 +3,9 @@ name: SmartBank AI — Build, Test & Deploy
 on:
   push:
     branches: [main, staging]
+  # Every pull request, whatever its base: stacked PRs otherwise merge with no
+  # evidence. Pushing and deploying stay limited to push and dispatch events.
   pull_request:
-    branches: [main]
   workflow_dispatch:
     inputs:
       deploy_environment:
