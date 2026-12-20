@@ -113,7 +113,22 @@ async def test_primary_agent_outage_is_reported_unavailable(client, router):
     assert body["human_review_required"] is True
 
 
-async def test_supporting_agent_outage_stays_advisory_and_is_disclosed(client, router):
+async def test_credit_advice_does_not_depend_on_the_fraud_agent(client, router):
+    """Credit assessment must not be affected by a fraud-agent outage.
+
+    It used to route to fraud detection as well, sending credit features to an
+    agent that needs a transaction — so every supporting call was rejected, and
+    each rejection counted against the fraud circuit until routine credit traffic
+    opened it. That supporting call was removed; this pins the result at the HTTP
+    level, where nothing else asserts it.
+
+    This replaces a test that asserted the opposite — that a degraded supporting
+    agent is disclosed in the explanation. No route fans out to more than one
+    agent any more, so that behaviour is unreachable here. The normalisation
+    logic it covered is still exercised directly in
+    tests/unit/test_advisory_routing.py, which is where it belongs until a
+    multi-agent route is reintroduced.
+    """
     router.unreachable.add("fraud-detection")
     async with client:
         response = await client.post("/v1/route", json=envelope(RequestType.CREDIT_ASSESSMENT, CREDIT))
@@ -121,7 +136,25 @@ async def test_supporting_agent_outage_stays_advisory_and_is_disclosed(client, r
     body = response.json()
     assert body["status"] == "advisory"
     assert body["recommendation"].startswith("REFER")
-    assert "fraud_detection" in body["explanation"]["summary"]
+    assert body["model"]["agent"] == "credit_risk"
+    # Nothing about a fraud outage may surface in credit advice, because credit
+    # no longer consults that agent.
+    assert "fraud" not in (body["explanation"]["summary"] or "").lower()
+
+
+async def test_no_route_fans_out_to_more_than_one_agent(orchestrator_module):
+    """Guards the test above: if a multi-agent route returns, revisit it.
+
+    The supporting-agent disclosure path in normalise_advisory_result is still
+    live code. Reintroducing a fan-out without restoring an integration test for
+    the degraded case would leave it unexercised over HTTP.
+    """
+    multi = {name: routes for name, routes in orchestrator_module.ROUTE_MAP.items() if len(routes) > 1}
+    assert not multi, (
+        "a route now fans out to several agents: "
+        + ", ".join(sorted(multi))
+        + ". Restore an integration test covering a degraded supporting agent."
+    )
 
 
 async def test_agent_errors_do_not_leak_internals_to_the_platform(client, router):
