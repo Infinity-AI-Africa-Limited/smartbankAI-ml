@@ -49,6 +49,27 @@ async def test_request_round_trips_to_an_advisory_response(client, request_type,
     assert body["contract_version"] == CONTRACT_VERSION
 
 
+@pytest.mark.parametrize(("request_type", "payload"), ROUND_TRIPS, ids=[rt.value for rt, _ in ROUND_TRIPS])
+async def test_every_routed_agent_accepts_the_payload(client, request_type, payload):
+    """A rejected supporting call still reports "advisory", so the status check above
+    missed credit_assessment sending credit features to the fraud agent."""
+    async with client:
+        response = await client.post("/v1/route", json=envelope(request_type, payload))
+
+    summary = response.json()["explanation"]["summary"] or ""
+    assert "Supporting signal unavailable" not in summary, summary
+
+
+async def test_aml_check_states_its_sar_review_advice(client):
+    """Regression: sar_review_recommended was dropped, leaving no recommendation."""
+    async with client:
+        response = await client.post("/v1/route", json=envelope(RequestType.AML_CHECK, AML))
+
+    body = response.json()
+    assert body["recommendation"] is not None, "AML advice was dropped in normalisation"
+    assert "Advisory only" in body["recommendation"], body["recommendation"]
+
+
 async def test_credit_assessment_returns_a_referral_recommendation(client):
     """Regression: the credit agent's advisory_recommendation was being dropped."""
     async with client:

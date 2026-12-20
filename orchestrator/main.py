@@ -114,6 +114,10 @@ async def verify_platform_request(request: Request) -> None:
 
 # ── HTTP client ───────────────────────────────────────────────────────────────
 
+# Client errors that signal an overloaded or timed-out agent rather than a bad request.
+CLIENT_ERRORS_COUNTED_AS_OUTAGE = frozenset({408, 429})
+
+
 async def call_agent(agent_name: str, endpoint: str, payload: dict, timeout_seconds: float = 10.0) -> dict:
     if circuit_breaker.is_open(agent_name):
         logger.warning("Circuit open for %s — returning fallback", agent_name)
@@ -127,23 +131,33 @@ async def call_agent(agent_name: str, endpoint: str, payload: dict, timeout_seco
     base_url = AGENT_URLS[agent_name]
     headers = {"X-Service-Token": settings.service_auth_token, "X-Client-ID": "orchestrator"}
 
+    failed = {
+        "agent": agent_name,
+        "status": "error",
+        "fallback": True,
+        "message": "Agent call failed. Human review required.",
+    }
     try:
         async with httpx.AsyncClient(timeout=timeout_seconds) as client:
             response = await client.post(f"{base_url}{endpoint}", json=payload, headers=headers)
+        if response.status_code in CLIENT_ERRORS_COUNTED_AS_OUTAGE or response.status_code >= 500:
             response.raise_for_status()
-            circuit_breaker.record_success(agent_name)
-            return response.json()
+        if response.status_code >= 400:
+            # The agent is up and refused this request. Counting that as an outage
+            # would let invalid requests open the circuit and take the agent
+            # offline for every tenant. 401/403 mean a service-token mismatch.
+            log = logger.error if response.status_code in (401, 403) else logger.warning
+            log("Agent %s refused the request with HTTP %s", agent_name, response.status_code)
+            return {**failed, "message": "Agent refused the request. Human review required."}
+        result = response.json()
+        circuit_breaker.record_success(agent_name)
+        return result
     except Exception:
         circuit_breaker.record_failure(agent_name)
         # Logged in full for operators; never returned to the caller, because the
         # detail can carry internal hostnames, payload fragments or stack context.
         logger.exception("Agent %s call failed", agent_name)
-        return {
-            "agent": agent_name,
-            "status": "error",
-            "fallback": True,
-            "message": "Agent call failed. Human review required.",
-        }
+        return failed
 
 
 # ── Request models ────────────────────────────────────────────────────────────
@@ -198,6 +212,32 @@ def _extract(result: dict[str, Any]) -> dict[str, Any]:
 # Agents name their advisory field differently; the credit agent deliberately uses
 # `advisory_recommendation` so nothing downstream can mistake it for a decision.
 RECOMMENDATION_KEYS = ("advisory_recommendation", "recommendation", "decision")
+NARRATIVE_KEYS = ("narrative", "explanation", "sar_narrative")
+
+
+def sar_review_advice(payload: dict[str, Any]) -> Optional[str]:
+    """State the AML agent's `sar_review_recommended` flag as advice to the MLRO.
+
+    Without this the flag was dropped: AML responses reached the platform with
+    no recommendation even when the model recommended a suspicious-activity
+    review. The wording keeps the decision and any filing with the MLRO.
+    """
+    flag = payload.get("sar_review_recommended")
+    if flag is True:
+        return (
+            "Refer to the MLRO: the model recommends a suspicious-activity review. "
+            "Advisory only; any SAR decision and filing remain with the MLRO."
+        )
+    if flag is False:
+        return (
+            "The model does not indicate a suspicious-activity review. "
+            "Advisory only; continue standard monitoring and analyst review."
+        )
+    return None
+
+
+def narrative_of(source: dict[str, Any]) -> Optional[Any]:
+    return next((source[key] for key in NARRATIVE_KEYS if source.get(key)), None)
 
 
 def normalise_advisory_result(
@@ -242,13 +282,17 @@ def normalise_advisory_result(
 
     recommendation = next(
         (payload[key] for key in RECOMMENDATION_KEYS if payload.get(key) is not None),
-        primary_result.get("recommendation"),
+        None,
     )
+    if recommendation is None:
+        recommendation = sar_review_advice(payload)
+    if recommendation is None:
+        recommendation = primary_result.get("recommendation")
     if recommendation is not None:
         recommendation = str(recommendation)
 
     narratives: list[str] = []
-    primary_narrative = payload.get("narrative") or payload.get("explanation") or primary_result.get("message")
+    primary_narrative = narrative_of(payload) or primary_result.get("message")
     if primary_narrative:
         narratives.append(str(primary_narrative))
 
@@ -267,7 +311,7 @@ def normalise_advisory_result(
             continue
         support_payload = _extract(result)
         top_factors.extend(collect_factors(support_payload, agent_name))
-        support_narrative = support_payload.get("narrative") or support_payload.get("explanation")
+        support_narrative = narrative_of(support_payload)
         if support_narrative:
             narratives.append(f"{agent_name}: {support_narrative}")
 
@@ -303,8 +347,10 @@ def normalise_advisory_result(
 ROUTE_MAP = {
     "fraud_check":        [("fraud_detection",      "/predict")],
     "fraud_explain":      [("fraud_detection",      "/explain")],
-    "credit_assessment":  [("credit_risk",           "/predict"),
-                           ("fraud_detection",       "/predict")],   # parallel
+    # Credit features carry no transaction, so the fraud agent cannot score them:
+    # the supporting call was always rejected and, counted as an outage, opened
+    # the fraud circuit for real fraud checks. Request fraud_check separately.
+    "credit_assessment":  [("credit_risk",           "/predict")],
     "aml_check":          [("aml_compliance",        "/analyse")],
     "recommend":          [("personalization",       "/recommend")],
     "chat":               [("conversational_ai",     "/chat")],
